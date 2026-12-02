@@ -20,7 +20,8 @@ __Limitations__:
       eg "a(b)|c(d)|a(e)f" match"aef" --> \1=="e", not \1==\2=="", \3=="e"
 - Alternation is longest match wins:
     (ab|abc) and (ab|abc)+ match "abc" --> "abc" vs "ab" PCRE
-- Search returns one of three results: found, not found, insufficient resources.
+- Search returns one of two results: found, not found (which includes
+   failure due to insufficient resources, info can be requested).
 - The width of the match tree is limited: viewing a
 match as a breadth first search, the number of nodes/level is limited:
 `".*a"` match "1234a67890" is width 11, `".*(a|b)"` doubles the width. The
