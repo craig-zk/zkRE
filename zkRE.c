@@ -1,11 +1,12 @@
 #if 0	// 1 to enable debug messages tracking DFA progress
-   #define DFA_DEBUG 1
+   #define DFA_DEBUG	   1
    #define DEBUGCODE(code) code
 #else
    #define DEBUGCODE(code)
 #endif
 
 #if 0		// print various stats
+   #define DFA_STATS	   1
    #define STATSCODE(code) code
 #else
    #define STATSCODE(code)
@@ -13,12 +14,13 @@
 
 // Formated for mono spaced font and [hard] tabs (==8)
 
-/* Date stamp: 2026-11-15
+/* Date stamp: 2026-12-01
 *****************************************
 Synopsis: Regular expression engine with ERE syntax for ASCII text.
 
 Syntax: {}[]()^$.|*+?\  \d\D  \s\S  \w\W \<\>  \0 .. \9  (?:) (?:i) (?:-i)
-    d (digit), s (space), w (word), <> (begin/end word), (?:) non-capturing
+    d (digit), s (space), w (word), <> (begin/end word), 
+    (?:) non-capturing, (?:i) case insensitive, (?:-i) case sensitive (default)
 See below for details.
 
 A non-recursive back tracking regular expression engine.
@@ -35,14 +37,18 @@ Limitations:
       eg "a(b)|c(d)|a(e)f" match"aef" --> \1=="e", not \1==\2=="", \3=="e"
  - Alternation is longest match wins:
     (ab|abc) and (ab|abc)+ match "abc" --> "abc" vs "ab" PCRE
- - Search returns one of three results: Found, not found, insufficient resources.
+ - Search returns one of two results: found, not found (which includes
+   failure due to insufficient resources, info can be requested).
  - The width of the match tree is limited: viewing a match as a breadth
    first search, the number of nodes/level is limited: ".*a" match
    "1234a67890" is width 11, ".*(a|b)" doubles the width. The compiler
    tweaks and the VM prunes to control growth, not always successfully.
- - Degenerate explosive growth doesn't happen with single character closures
-   (eg ".*a.*b.*c.*d", "a*a*ab"). More work is being done.
-   The better engines are (O(m*n) m==[dn]fa.len, n==search text len).
+ - Degenerate explosive growth doesn't happen with single character and fixed 
+   width closures (eg ".*a.*b.*c.*d", "a*a*ab", "(abc)*", "(....)*"). 
+   More work is being done.
+ - The better engines are guarantee (O(m*n) m==[dn]fa.len, n==search text len).
+   Not me, sometimes I can do better (when finding a match), other 
+   times *much* worse (see "speed table" for examples).
 
 Tests: 1,200+ hand written tests, 221 are Henry Spencer's regular
 expression tests (10 of which were modified).
@@ -81,7 +87,9 @@ int main(int argc, char* argv[]){
    doRE("(a.c){1,2}","abcadcaec",0x0);  // match \1 == "adc" (22 byte DFA)
    doRE("(ab*c)+","abbbcacab",0x0);     // match \1 == "ac"  (24 byte DFA)
    doRE("a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaa",
-        "aaaaaaaaaaaaaaa",0x0);         // match             (106 byte DFA)
+        "aaaaaaaaaaaaaaa",0x0);         // match             (86 byte DFA)
+   doRE("(\\d+)\xC2\xB0",         // UTF-8 °, note count: -->((37,4),"75")
+         "At the tone, the temperature will be 75\xC2\xB0""F",RE_SEARCH);
    doRE("(test\\w*)","it was a testing time",RE_SEARCH);  // \1 == "testing"
    return 0;
 }
@@ -114,7 +122,7 @@ Data(183,177)
 
 zkl: var r=RegExp(0''(\d{3}-|\(\d{3}\)\s+)(\d{3}-\d{4})')	# 61 bytes
 zkl: t:=Time.Clock.runTime; r.search(d,True); Time.Clock.runTime-t
-0.00113
+0.001379
 zkl: r.matched
 L(L(182995,14),"(65O) ","253-OOO1")    // 65"O" is zero, don't match here
 #GNU grep -P  --> 0.006s
@@ -160,19 +168,21 @@ zkl: t:=Time.Clock.runTime; r.search(d,True); Time.Clock.runTime-t
  *
  * DFA = Deterministic Finite Automata. Read as NFA (Non-Deterministic)
  * Routines (also in zkRE.h) See also regcomp(3), regexec(3):
- *  regExpCompile: Compile a regular expression into a DFA.
- *	char *regExpCompile(char *pattern, Byte *dfa, int *dfaSz)
+ *   -regExpCompile: Compile a regular expression into a DFA.
  *	Returns: NULL if OK, else error string
  *	1000 is a decent DFA size for run of the mill expressions,
  *	3000 will handle some pretty nasty machine generated ones.
  *	I like to use a big buffer and post allocate.
- *  regExpMatch: Run the DFA to match a pattern.
- *	int regExpMatch(Byte *dfa, char *textToMatch
- *	unsigned int flags, char *tags[], ReErrorInfo *ep);
- *  dfaDump: Print the DFA.
- *  See the actual routines for what the paramaters are and zkRE.h for flags.
+ *   -regExpMatch: Run the DFA to match a pattern.
+ *   -dfaDump: Print the DFA.
+ *   -dfaSz: Return the size, in bytes, of a DFA. Zero, or seg fault, if
+ *      garbage.
+ * See the actual routines, or zkRE.h, for signatures what the paramaters are
+ *    and flags are.
 
  * Regular Expressions:
+ *   Definition: Longest: Farthest, right most, end point. It is *not* "the
+ *		 	most characters".
  *   [1]  char		Matches itself, unless it is a special
  *                      character (metachar): . \ [ ( | * + ? ^ $ sometimes {
  *
@@ -192,7 +202,7 @@ zkl: t:=Time.Clock.runTime; r.search(d,True); Time.Clock.runTime-t
  *                      characters S upto E, inclusive. The special
  *                      characters "]" and "-" have no special
  *                      meaning if they appear as the first chars
- *                      in the set.
+ *                      in the set. Does not case fold.
  *                      Example:   Matches:
  *			--------   -------
  *			[a-z]	   Any lowercase alpha.
@@ -335,13 +345,16 @@ zkl: t:=Time.Clock.runTime; r.search(d,True); Time.Clock.runTime-t
  *   ed - text editor		Un*x Programmer's Manual
  *   Advanced editing on Un*x	B. W. Kernighan
  *   RegExp routines		Henry Spencer
- *   "Regular Expression Matching Can Be Simple And Fast"
- *      https://swtch.com/~rsc/regexp/regexp1.html 
- *   "Regular Expression Matching: the Virtual Machine Approach"
- *      https://swtch.com/~rsc/regexp/regexp2.html
- *   "Regex engine internals as a library"
+ *   Russ Cox:
+ *     Implementing Regular Expressions : https://swtch.com/~rsc/regexp/
+ *     "Regular Expression Matching Can Be Simple And Fast"
+ *        https://swtch.com/~rsc/regexp/regexp1.html 
+ *     "Regular Expression Matching: the Virtual Machine Approach"
+ *        https://swtch.com/~rsc/regexp/regexp2.html
+ *   Andrew Gallant's Blog : "Regex engine internals as a library"
  *      https://burntsushi.net/regex-internals/
  *   https://en.wikipedia.org/wiki/Regular_expression
+ *   https://en.wikipedia.org/wiki/ReDoS : RE denial of service (ReDoS)
  *   The Stack Overflow Regular Expressions FAQ:
  *      https://stackoverflow.com/questions/22937618/reference-what-does-this-regex-mean/22944075#22944075
  *   https://wiki.haskell.org/Regular_expressions#.28apple.7Corange.29
@@ -572,10 +585,10 @@ static Byte *dfaScanForward(Byte *dfa, int stopAt, int inThisNode, Byte **);
 
     // This code has optimizations that assume match is case sensitive
 #define CEQ(a,b) 	((a) == (b))		// character ==
-    // a is lowercase letter, b is character of unknown case
-    // b | 0x20 maps only [A-Z] to [a-z], no other character
+    // a is lowercase letter, B is character of unknown case
+    // (B | 0x20) maps [a-zA-Z] to [a-z], other chars map elsewhere
     // Haven't thought about UTF-8
-#define CEQi(a,b) 	((a) == ((b) | 0x20) )
+#define CEQi(a,B) 	((a) == ((B) | 0x20) )
 
 
   /////////////////////////////////////////////////////////////////////////
@@ -595,8 +608,8 @@ typedef struct{
 
 typedef struct{
    UChar *p0;
-   Byte  *dfa, *endDFA, *mp, *digitSet, *tagLog, *stake, *sp, oie;
-   int    tagi, tagc, ortagc, nakedOR, casei;
+   Byte  *dfa, *endDFA, *mp, *digitSet, *tagLog, *stake, *sp;
+   int    tagi, tagc, ortagc, nakedOR, casei, oie;
    Str   *str;
    Tag   *tagstk;
    unsigned nodeId, orCnt, flags;
@@ -644,6 +657,9 @@ static Byte  *chr2str(
      * Input:
      *   pat:   Pointer to regular expression string to compile.
      *   flags: Bits
+     *       RE_NO_REFS: Disable back references: \1
+     *       RE_CASEi: Turn on case insensitive matching. Same as (:i)
+     *       RE_ALL_TAGS_COSMETIC: Turn () into (?:)
      *   dfa:   Pointer to dfa[*dfaSz] where DFA will be stored
      *   dfaSz: Pointer to size of buffer allocated for DFA.
      *          Returns size actually used. You can allocate & copy dfa.
@@ -732,8 +748,13 @@ char *regExpCompile(char *pattern, int flags,
    /////////////////////////////// post process DFA
 
    /* Ponder:
+    * -Reverse anchored: If pattern ends with $ & HAVE_MEMRCHR: PREFIX -->
+    *    eagar DOTSTARz (almost: no longest). Or if have reverse DFA, start
+    *    at end
     * -Expand PREFIX: (abc|def) --> FAX 2 ABC\0DEF\0
-    * -Convert a*abc to a*bc, the PACMAN applies
+    *    (a|b)a --> aa  actually, generalize that, ie reduce to aa
+    * -Convert a*abc to a*bc, PACMAN applies
+    *    (a|b) --> ([ab])
     * -Common prefix: (dog|dogs) --> dogs?, a(bc\d) --> abc
     * -Group holds: (cat|dog) --> HOLDS1OF(cat,dog)
     *   ??Search for any of: find any of ("cat","dog")
@@ -771,8 +792,10 @@ char *regExpCompile(char *pattern, int flags,
     *   there is a winner or not. A less restrictive DFAF_PINNED.
     * Node before DOTSTAR (eg "(a|b).*c") means there are disparate paths to
     *   DOTSTAR which means a longer path can preempt the shorter one.
+    * Back references nuke OIE  !!! not always, should figure this out
+    * hooverPrefix sets dfaFlags
     */
-   if(cscape.oie && !(*dfa & DFAF_PINNED)){  // hooverPrefix sets dfaFlags
+   if(cscape.oie && !(*dfa & (DFAF_HAS_REFS | DFAF_PINNED))){
       Byte *dfa1 = dfa + 1, *ds, *dsb, *node;
 
       if(*dfa1 == PREFIX) dfa1 += PFXHEADERSZ + dfa1[1];
@@ -1103,7 +1126,7 @@ static char *compile(UChar *p, CompileState *cscape, int justLooking){
 	 case '{':	// {M,N}, {N}, {,N}, {M,}  invalid form --> CHR {
 	 {
 	    // {1,1} --> noop. {1,} --> CLOP. Somebody did this
-// {0,} --> CLO
+// {0,} --> CLO, the VM does this but it is extra overhead
 	    char *tags[2 * RE_MAX_TAG];
 	    int   M = 0, N = 0, pacman = 0, hz;
 	    Byte  mndfa[] = { // RegExp(0''{(?:(\d+)|(\d*),(\d*))}') eat dogfood
@@ -1294,7 +1317,7 @@ static char *compile(UChar *p, CompileState *cscape, int justLooking){
 	    if(tp->hasOR){	// dfa --> EOT n EDON
 	       Byte *sav;
 
-	       STORE(EDON);
+	       STORE(EDON);  //!!! packrat: reduce (a|b)a to aa
 	       if(!(justLooking &&	// (a*|b): Don't move STAKE
 		    cscape->stake > tp->botAddr)){
 	          sav = mp + 1;
@@ -1580,8 +1603,9 @@ static Byte *chr2str(
     *   -(a|ab|abc) --> a(|b|bc): Prefix of [a]
     *   -(a|b|c+): Prefix of [abc]
     *   -\d, [0-9] : 10 prefix characters: [0123456789]
-    *   -(a*) --> [a.] == [] : "a" does not need to be in the search text
-    *     which means it can not be an anchor.
+    *   -a*, (a*) --> [a.] == [] : "a" does not need to be in the search
+    *     text which means it can not be an anchor.
+    *   -a+ --> [a]
     *   -a*b --> [ab] : "a" may or may not be in search text but "b" has
     *     to be. So "a" can be a maybe anchor in conjuction with "b".
     *    In general, closures have to be "anchored" to be a prefix.
@@ -1618,7 +1642,7 @@ doitagain:
      if(*dfa==BOT)	 dfa++;		// (((((a
      else if(*dfa!=PACMAN) break;
    if(*dfa==END || *dfa==EOL){
-      if(clo){
+      if(clo){			// (ab)*c  -->END CHR c, (ab)*$ --> END EOL
       	 if(suffix==1) return 0;	// closure not terminated by anchor
 	 return z;
       }
@@ -1708,14 +1732,14 @@ premore:
       knowNode:
       {
 	 Byte *nextOR = dfaScanForward(++dfa,AORB,1,0);
-	 int   clod;
+	 int   clod, clobber = 0;
 	 z = 1;
 	 if((*dfa == BOT && dfa[2] == AORB) ||		// (|b) 
 	     *dfa == AORB){ z = 0; goto done; }		// (?:|b)
 	 while(1){
 	    n = _hooverPrefix(dfa,bitTable,suffix,str,end,&clod);
 	    if(!n){ z = 0; goto done; }	// this clause no prefix --> OR has none
-	    clo |= clod;
+	    clobber |= clod;
 	    if(!nextOR) break;
 	    dfa      = nextOR;
 	    if(dfa[ORSZ] == AORB){ z = 0; goto done; }  // (a||b)
@@ -1724,7 +1748,12 @@ premore:
 	    if((*dfa == EOT && dfa[2] == EDON) ||	// (a|)
 	        *dfa == EDON){ z = 0; goto done; }	// (?:a|)
 	 }//while
-	 if(clo){ dfa = dfaScanForward(dfa,EDON,1,0); cloSz = 1; }
+	 if(clo || clobber){
+	    dfa = dfaScanForward(dfa,EDON,1,0);
+	    cloSz = clo ? 2 : // (a|b)*c, (a|b*)*c --> skip over EDON/END
+	    		  1;  // (a|b*)c --> skip over EDON
+	    clo |= clobber;   // child clo means clo
+         }
       done: ;
       }
          *str = 0;
@@ -1750,6 +1779,7 @@ static Byte *hooverPrefix(Byte *dfa, Byte *mp){
    if(*dp==CLO && dp[1]==ANY) goto pinned;	// ".*\w", ".+\w"
    
    if(_hooverPrefix(++dfa,pset,1,&str,0,0)){
+      DEBUGCODE( printf("PSET ["); for(n = 0; n < MAXCHR; n++) if(ISINSET(pset,n)) printf("%c",n); printf("]\n"); )
       for(c = 0, n = 0; c < MAXCHR && n <= MAX_PREFIXES; c++)
          if(ISINSET(pset,c)) prefixes[n++] = c;  // overfill for next test
       if(n<=MAX_PREFIXES){
@@ -1883,6 +1913,13 @@ static int packRat(
  ////////////////////////// Run the DFA ///////////////////////////////////
 //////////////////////////////////////////////////////////////////////////
 
+   /* Ponder:
+    * -Multibyte fetch: read n bytes (every time) of dfa as eg an int64,
+    *   then break it up as needed. I have my doubts (dfa is small, hot and
+    *   is probably in the cache), would have to pad the dfa (back (for
+    *   overflow protection) and front to get the alignment right for int).
+    */
+
    // If I were to malloc the Fibers vector, each Fiber would only 
    // have the actual tags actually used (vs RE_MAX_TAG)
 typedef struct Fiber{	// a "green" thread
@@ -1908,10 +1945,10 @@ typedef struct Fiber{	// a "green" thread
     *   HEADROOM is typically 3 and if NUM_FIBERS is 4 seg fault so I won't
     *   compile those cases.
     */
-#define NUM_FIBERS     20  // 20 works for me, !! > HEADROOM + 1
+#define NUM_FIBERS	20  // 20 works for me, !! > HEADROOM + 1
 
 #define DOT_SPANS	15	// the number of .* closures in DFA, soft
-#define DFA_SPANS	20	// 
+#define DFA_SPANS	30	// OR can create a lot of spans
 typedef struct{ Byte *dfa; UChar *begin; }		       DotSpan;
 typedef struct{ Byte *dfa; UChar *begin, *end; unsigned w, n; }DfaSpan; // fastest
 //typedef struct{ Byte *dfa; UChar *begin, *end; unsigned w,n; UChar *wp; }DfaSpan;// for testing
@@ -1928,14 +1965,16 @@ typedef struct{
    unsigned gid:32, winningGID:32;	// group ID for ?+*, can roll over
    UChar   *ep;		// global so parent can know if matched happened
    UChar   *bol, *eos;	// begining/end of line/string (static)
+   UChar   *mbol;	// where match starts (if RE_SEARCH, >= bol)
    UChar   *are;	// used by CLO/CLOP/ONE/CLOMN --> fork()
    char   **bopat;	// point to the "master" copy (which includes eopat)
    ReErrorInfo *epac;
    PrefixSpan pspan;
-   DotSpan  dotSpans[DOT_SPANS];	// because I don't lock step lp
-   DfaSpan  dfaSpans[DFA_SPANS];
-   int      spans, spnIdx, spans2, spn2Idx;
-   STATSCODE( int hw; int forks; ) // track number of Fibers created
+   DotSpan    dotSpans[DOT_SPANS];	// because I don't lock step lp
+   DfaSpan    dfaSpans[DFA_SPANS];
+   int        spans, spnIdx, spans2, spn2Idx;
+   STATSCODE( int hw; int forks; )  // track number of Fibers created
+   STATSCODE( int hwgid; int hws; ) // max gid & serial
    DEBUGCODE( Fiber *f;)    // current Fiber. Fuzzy as GC recursion reorders
 }MotherShip;	// aka Ship of State  8,392 bytes 64 bit pointers & 20 Fibers
 
@@ -1955,6 +1994,18 @@ static int    forkk(
 #if DFA_DEBUG
    static Byte *_dfaaddr0;   // for debug: dfa - _dfaaddr0 --> address in DFA
    #define DFA_ADDR(_,dfa) (dfa - _dfaaddr0)
+#endif
+
+#if DFA_STATS
+static void updateHW(MotherShip *m){
+   if(m->hwgid < m->gid)    m->hwgid = m->gid;
+   if(m->hws   < m->serial) m->hws   = m->serial;
+}
+static void stats(MotherShip *m, char *msg){
+   printf("%s: Fibers: %d  Dups/fluf: %d  gids: %d  serial: %d  Dot Spans: %d, Dfa Spans: %d\n",
+      m->biggusMatchus ? "BiggusMatchus" : msg,
+      m->hw,m->forks - m->hw,m->hwgid,m->hws,m->spans,m->spans2);
+}
 #endif
 
 /* regExpMatch: Run dfa to find a match, either static or search.
@@ -1996,11 +2047,13 @@ static int    forkk(
  *      RE_MID : If text points into the middle of a bigger text,
  *          ie ^ is not text[0]
  *	  If set, text[-1] MUST be at valid! A couple of OPs will look
- *	    there if they can.
+ *	    there if they are allowed.
  *      RE_SEARCH : Move start forward on each fail trying to find a match.
  *      RE_1ST_MATCH : Stop at first match found. Might not be the longest
  *        match. Faster if match doesn't consume the entire input or
  *        multiple matches.
+ *      RE_ALL_TAGS_COSMETIC : Treat () as (?:). This enables some
+ *        optimizations.
  *   tags:  char *tags[2 * RE_MAX_TAG] or 0, these are the "(" ptrs into text
  *      if tags[0..RE_MAX_TAG - 1] != 0 then
  *        tags[n]-->start of match, tags[RE_MAX_TAG + n]-->end of match
@@ -2078,6 +2131,7 @@ tiptop:		// start over, as in doing a search
    // mass zero instead of m.a = m.b = m.c ... = 0  35 bytes
    // Don't need to do this everytime, revisit if slower, and it is,
    //   measurable but pretty small (< 0.001s compared to DOTSTARz for 200k)
+   STATSCODE( updateHW(&m); )
    memset(&m.errorCode, 0,
 	  offsetof(MotherShip,bol) -  offsetof(MotherShip,errorCode));
    // match fail means all Fibers have run and died, ie lists initialized
@@ -2157,6 +2211,7 @@ ms->eos
 
 onWithIt:
    DEBUGCODE( if(move) printf("--------------->Starting search @%-.40s\n",lp) );
+m.mbol = lp;
    ep = pmatch(&m,afa,lp,bopat,&stator);  // match or queue Fibers
 
    #if 0 	// or: (and next #if 0 goes away) ever so slightly slower?!?
@@ -2176,7 +2231,7 @@ onWithIt:
    if(!ep){	// no match or Fibers queued
       if(stator.badDFA || stator.noHolds || m.errorCode){
       fail:
-	 STATSCODE( printf("No match: Fibers: %d  Dups/fluf: %d  gids: %d  serial: %d\n",m.hw,m.forks - m.hw,m.gid,m.serial); )
+	 STATSCODE( updateHW(&m); stats(&m,"No match"); )
 	 return REX_FAIL;
       }
 
@@ -2228,7 +2283,7 @@ success:
 
    eopat[0] = (char *)ep;  // entire matched, bopat[0] set up there pre-match
 
-   STATSCODE( printf("%s: Fibers: %d  Dups/fluf: %d  gids: %d  serial: %d\n",(m.biggusMatchus ? "BiggusMatchus" : "Match"),m.hw,m.forks - m.hw,m.gid,m.serial); )
+   STATSCODE( updateHW(&m); stats(&m,"Match"); )
    return REX_MATCHED;
 }
 
@@ -2281,8 +2336,26 @@ static void listFibers(MotherShip *m){
 	 f->dfa - _dfaaddr0, f->running ? "+?" : "",
 	 f->running ? "running" : "ready", f->lp);
 }
-#endif
+static void listSpans(MotherShip *m){
+   DotSpan *ds  = m->dotSpans;
+   DfaSpan *dfs = m->dfaSpans;
+   UChar   *bol = m->bol;
 
+   printf("%d Dot Span:\n",m->spans);
+   for(int n = m->spans; n--; ds++)
+      printf("%ld: [%ld,$):%-.20s\n",ds->dfa - _dfaaddr0, 
+	     ds->begin - bol, ds->begin);
+   printf("%d Dfa Span:\n",m->spans2);
+   for(int n = m->spans2; n--; dfs++)
+      printf("%ld: [%ld,%ld)(%4d) w=%d:%-.20s\n",dfs->dfa - _dfaaddr0, 
+	     dfs->begin - bol, dfs->end - bol, 
+	     (int)(dfs->end - dfs->begin),
+	     dfs->w,dfs->begin);
+}
+#endif	// debug routines
+
+
+//////////////////////////////// Spans
 
     /* DFA Spans: A dfa:span describes a segment of the search text that has
      * been searched: foreach n in length(span): dfa.match(span + n)
@@ -2295,20 +2368,41 @@ static void listFibers(MotherShip *m){
      *   can cause a race condition (another Fiber accessing your span). If
      *   you have to do it, you will also have to make span adjustments
      *   after every fork.
-     * The first .* (in the re) seen signals that all text past the start of
-     *   the span has been searched, if no match, no match possible for
-     *   that dfa or any subsequent dfa. Uness back references. Or ORs.
+     * .* as a choke point: Consider "a.*z" search "abcd", Naively, we would
+     *   have start points of "a", "b" .. "d". After "a", spans would then
+     *   bail at .* for b,c and d but we can do better. When start point "a"
+     *   fails, we *know* no subsequent start point can win so don't bother
+     *   checking "b", just fail. Op OIE. And, as always, back refs.
      * Circular array, when full, stays full, newest entry overwrites the
      *   oldest. So can just search from zero.
      * Things that turn off spans:
-     *   -Back references:
-     *     +If a tag is set before a span ('(f.o).*\1')  \1 is constant
-     *      *per* match. If RE_SEARCH, effectively becomes '.*(f.o).*\1',
-     *      which invaildates span.
-     *     +Tags are closed:  '([cr]..)*.*\1'
-     *     +Tag set in span: '.*([cr]..).*\1'
-     *   -Alternations: spans of single character closures (ie .* a*) don't
-     *    care but wide closures and singlton PACMANs do.
+     *   -Back references: Two closures: first sets tag, second (or third or
+     *     fourth, ...) sets span that closes path for winning match. ie
+     *     path that would be a winner without a ref is no longer the
+     *     winner. There can be many paths that are "winners", the "rules"
+     *     tell us how to choose one and back refs change them.
+     *     > '([cr]..)*.*!\1' / "catrat !cats"
+     *       "catrat !rats" works
+     *       DOTSTARb: pass 1: \1="rat", span=" !cats", width=6
+     *         CHR "!"\1: c!=r fail
+     *         this is the winner without ref
+     *       DOTSTARb: pass 2: \1="cat", span="rat !cats", width=3:"rat"
+     *         can't find "!", fail
+     *         this is the winner but pass1 closed this path
+     *       DOTSTARb: pass 3: \1=null,  span="catrat !cats", width=3:"cat"
+     *         can't find "!", fail
+     *     > '.*([cr]..).*!\1'
+     *       "catrat !rats" works but not "catrat !cats"
+     *       Pretty much the same as above: The [greedy] rat pass shuts the
+     *       door on the cat pass.
+     *     > RE_SEARCH: '([cr]..).*!\1' / "catrat !rats"
+     *       "catrat !cats" works. Search is an eagar closure so this is the
+     *       above in reverse.
+     *     > OR:  "(...|)([cr]..).*!\2" / "catrat !cats"
+     *       Here, OR serves as the first closure
+     *   -Alternations: Disjoint spans are a real problem.
+     *    Spans of single character closures (ie .* a*) don't care but wide
+     *    closures do.
      *   -PREFIX: A problem for wide closures
      */
 #define NEXT_SPAN(n,N) (((n) + 1) % N)
@@ -2334,6 +2428,7 @@ static inline DotSpan *spanner(MotherShip *m, Byte *dfa){
    // Helper for DOTSTARb & z
 static inline int dotsplat(MotherShip *m, Byte *dfa, UChar *lp, int *n){
    DotSpan *ds;
+
    if(m->hasRefs) return 2;	// back references!
 
    ds = spanner(m,dfa);
@@ -2347,19 +2442,21 @@ static inline int dotsplat(MotherShip *m, Byte *dfa, UChar *lp, int *n){
    return 1;
 }
 
-    /* Notes:
-     *   -"a*" match aaabc: Match stops at b ie "a" doesn't match "b" so set
-     *    span end to c (lp + 1)
-     *   -"(aaa)*" (fixed width closure): match aaaab: match stops at ab but
-     *    can set span end to b
-     *   -I dare you to measure a speed diff
-     * Returns: 0: in span, done, 1: no span, go, 2: new span, 3: span merged
-     * A span is [start..end), single char span is (lp,lp + 1), empty: (lp,lp)
-     *   An empty span is useful as initializer/place holder
-     * !caller: initialize _ds to zero!
-     */
+   /* Notes:
+    *   -"a*" match aaabc: Match stops at b ie "a" doesn't match "b" so set
+    *    span end to c (lp + 1)
+    *   -"(aaa)*" (fixed width closure): match aaaab: match stops at ab but
+    *    can set span end to b
+    *    I dare you to measure a speed diff
+    * 
+    * Returns: 0: in span, done, 1: you have work
+    * 
+    * A span is [start..end), single char span is (lp,lp + 1), empty: (lp,lp)
+    *   An empty span is useful as initializer/place holder
+    * !caller: initialize _ds to zero!
+    */
 static int addDfaSpan(MotherShip *m, Byte *dfa, 
-		      DfaSpan **_ds, UChar **_lp, UChar **end)
+		      DfaSpan **_ds, UChar **_lp, UChar **end, int isOR)
 {
    DfaSpan *ds = m->dfaSpans;
    UChar   *lp = *_lp;
@@ -2377,34 +2474,94 @@ static int addDfaSpan(MotherShip *m, Byte *dfa,
 	    // checking w first is faster than just <
 	    // (ds->n) is faster yet but just barely and overhad of 
 	    //   reseting n to w - 1 not worth it
-	    if(ds->w && ds->n < ds->w){ ds->n++; return 3; }
+	    if(ds->w && ds->n < ds->w){ ds->n++; return 1; }
 #else
 //if(ds->w && ds->n < ds->w) ds->n++;
-	    if(ds->w && (lp <= ds->wp + ds->w)) return 3;
+//!!! wp should point to end of window, then lp < ds->wp, no match
+	    if(ds->w && lp <= ds->wp + ds->w) return 3;
 #endif
 //if(ds->w &&ds->n >= ds->w)printf("HOHO %d\n",ds->n);
-	    return 0;	// nope
+	    return 0;	// subset, all searched
 	 }
 
+	 //ds->n = ds->w;	// slower
 	 *_ds = ds;
+	 if(isOR) continue;	// not in this span, maybe another?
 
-	 if(lp <= ds->begin){  // typical: closures moon walk 
+	 if(lp <= ds->begin){	// left of span
+	    // common: subsequent closures moon walk: a*b* / aaa
+	    // a forks bs greedy: bn sets span, bn-1 is left of span
 //int n = lp - ds->begin; if(n < -1) printf("do i care %d\n",n);
 	    *end = ds->begin; ds->begin = lp;	// lp left of span
-	    ds->n = 0;  //ds->wp = lp;
+	    ds->n = 0;     //ds->wp = lp;
 	 }
 	 //else (lp >= ds->end) : next chunk(sub clo) or PREFIX
 	 // caller will adjust
-	 else if(lp >= ds->end) ds->n = 0;  // { ds->wp = lp; ds->n = 0; }
-	 return 3;
+	 else if(lp >= ds->end) ds->n = 0;  //{ ds->wp = lp; ds->n = 0; }
+	 return 1;
       }
+   if(isOR && *_ds) return 1;	// [at least one] span exists for dfa
    ds = &m->dfaSpans[m->spn2Idx]; m->spn2Idx = NEXT_SPAN(m->spn2Idx,DFA_SPANS);
    if(m->spans2 != DFA_SPANS) m->spans2++;
    ds->dfa   = dfa;
    ds->begin = ds->end = lp;
-   ds->w     = ds->n   = 0;  //ds->wp = lp
+   ds->w     = ds->n   = 0;  //ds->wp = lp;
    *_ds	     = ds;
-   return 2;
+   return 1;
+}
+
+   /* For spans that are part of a OR stream.
+    * The problem: Consider "(a|b|c|d)" a,b,c,d composites. Prefix &
+    *   closures are monotonic, their start points increase or decrease.
+    *   Knowing this, a span can bridge disjoint areas knowing they will not
+    *   contain a start point. OR start points are spastic so that
+    *   assumption is void, two disjoint spans can be on either side of a
+    *   valid third span, preventing the first two spans from merging.
+    *   If the OR clauses were scheduled monotonically (by length of match),
+    *   this issue would be moot but the compiler doesn't know (closure
+    *   length is a run time thing) and, at run time, the scheduler doesn't
+    *   know the length until after a span has been searched.
+    * _ds is an existing span, begin/end is a potentially disjoint span to be
+    * merged with _ds or remain stand alone (ie allocated).
+    * begin/end share dfa with _ds
+    * Notes:
+    *   -See op_CLO for discussion of OR
+    *   -Would be nice if the compiler noted that, in "(a*|b*)", those
+    *    closures are not OR spans. This implementation seems to suppress
+    *    extra spans.
+    */
+static void mergeSpan(
+   MotherShip *m, DfaSpan *_ds, UChar *begin, UChar *end, unsigned w)
+{
+   Byte    *dfa;
+   DfaSpan *ds;
+
+   if(_ds->begin == _ds->end ||   // empty span, use it
+	  _ds->begin < m->mbol){  // RE_SEARCH has moved past span, recycle
+//!!!??? if reuse, can ds->end be > end?
+//if(_ds->begin < m->mbol && end < _ds->end) printf("SQUISH\n");
+      _ds->begin = begin; _ds->end = end; _ds->w = w;
+      return;
+   }
+
+   dfa = _ds->dfa; ds = m->dfaSpans;
+   for(int n = m->spans2; n--; ds++)
+      if(ds->dfa==dfa && !(end < ds->begin || ds->end < begin)){
+	 // new span overlaps existing, merge
+	 if(begin < ds->begin)  ds->begin = begin;
+	 else if(ds->end < end) ds->end   = end;
+	 // else subset, not supposed to happen?
+	 return;
+      }
+   // new span is disjoint from all existing spans, add new
+   ds = &m->dfaSpans[m->spn2Idx];
+   m->spn2Idx = NEXT_SPAN(m->spn2Idx,DFA_SPANS);
+   if(m->spans2 != DFA_SPANS) m->spans2++;
+   ds->dfa   = dfa;
+   ds->begin = begin; ds->end = end;
+   ds->w     = w; ds->n = 0;  //ds->wp = lp;
+
+   return;
 }
 
 //////////////////////////////////////
@@ -2441,7 +2598,7 @@ static int addDfaSpan(MotherShip *m, Byte *dfa,
     * Post spans: *Much* smaller diffs but ...
     *   - Using the info listed in table at top of TAIL_CALL section. The
     *     diff is a complete search [here], not to first match (ie slower).
-    * RE  flags = 0x00		    |    0   |  g==w  |   g<w  |  g<=w  | x 0
+    *       RE  flags = 0x00	    |    0   |  g==w  |   g<w  |  g<=w  | x 0
     * (1)  .*a.*b.*c.*d		    | 0.0300 | 0.0280 | 0.0032 | 0.0000 | 400X
     * (2)  .*[a_].*[b_].*[c_].*[d_] | 0.0842 | 0.0837 |	0.0190 | 0.0151 |   5X
     * (3)  a*a*ab		    | 0.0006 | 0.0006 |	0.0001 | 0.0001 |  72x
@@ -2497,7 +2654,7 @@ static int forkk(
 //, move serial propagatation here???? fors:
 //if(!serial && stator->f->serial) serial = stator->f->serial;
 
-   DEBUGCODE( listFibers; )	// for use in GDB
+   DEBUGCODE( listFibers; listSpans; )	// for use in GDB
 
    STATSCODE( m->forks++; )
 
@@ -2994,6 +3151,7 @@ static UChar *doNode(	// dfa[-1] == NODE
       // queue [next] OR (if there is another in this node).
 
       if(!moreOR){	// no more OR, this node has been processed
+//!!!??? do I care if no EDON?
 	 dfa = dfaScanForward(dfa,EDON,1,0);
 	 if(!dfa) break;		// that is bad
 	 //_stator->dfa = dfa + 1;	// ??? not looked at
@@ -3125,6 +3283,10 @@ static int doNodeGlider(
      * Fact: Only need to match dfa/lp once, no matter what CLO contains.
      * Prefix spans: If CLO is the first op (eg "(aaa)*", not "b(aaa)*") and
      *   RE_SEARCH, it is special:
+     *   -A PREFIX contains the characters that start the span and maybe one
+     *    that can not be in the span ("(ab)*c" --> "ac", "([abc]b)*d -->
+     *    "abcd"). "." removes: ("(.b)*c" --> "c"). The PREFIX might
+     *    effectivily be ".".
      *   -start point will monotonically increase in sporatic steps
      *     DOTSTAR should also but doesn't
      *   -Unlike a "regular" span, this span will *never* be revisited. It
@@ -3146,18 +3308,24 @@ static int doNodeGlider(
      *      determine this at runtime, would need annotatation to closure to
      *      prune. Right now, the cost is low enough.
      *    If no [child] span, the closures are expensive, it gets really ugly.
+     *  -Back references: See commentary in spans code. Not our problem, we
+     *    will set all tags, later closures problem to search for them. We
+     *    can contain refs but not closures.
      * Generalize:
-     *   -prefix span not really needed anymore.
-     *   -have to account for [begin .. begin + W)
-     *   -lp can be: left, in, right of span
-     *   -left/right: Both expanding span and reseting span. The W window
-     *    moves to lp.
-     *    assert: The only lps that can be in Ww will in the
-     *    next (W - 1) calls to gliderGun. There may be less (eg PREFIX past
-     *    span, which can miss window reset).
-     *    !!!GC? don't think so, scheduler only runs later clos
-     *    !!!  queued
-     *    So, two options: Time/work vs storage/complexity.
+     *  -If not for back references, prefix spans would not be needed.
+     *  -have to account for [begin .. begin + W) aka Ww aka W window
+     *  -lp can be: left, in, right of span
+     *  -left/right: Both expanding span and reseting span. The Ww
+     *   moves to lp.
+     *   assert: The only lps that can be in Ww will in the
+     *   next (W - 1) calls to gliderGun. There may be less (eg PREFIX past
+     *   span, which can miss window reset).
+     *  -OR can drop start points into the middle of the span. But, if
+     *   outside Ww then I will, or have, looked at that point.
+     *   If inside Ww, treat it as above.
+     *   ie it just works (to my amazement and skepticism). Unless PACMAN
+     *   or GC, which I talked about in op_CLO.
+     *  --> So, two options: Time/work vs storage/complexity (minor diffs)
      *    -don't cache lp & count, just let the next W calls through. Can
      *     result in some extra work.
      *    -don't count, use window. More overhead and slower.
@@ -3185,8 +3353,7 @@ static int gliderGun(MotherShip *ms, Byte *dfa, UChar **_lp,
 	 if(lp >= pspan->begin + pspan->width) return 0;  
 	 // else in [start point .. start point + W) & > previous lp
       }
-   }else if(!(pacman && ms->fors))
-	    if(!addDfaSpan(ms,dfa,&ds,&lp,&es)) return 0;
+   }else if(!addDfaSpan(ms,dfa,&ds,&lp,&es,ms->fors)) return 0;
    ms->clo1 = 0;
 
    memcpy(bopat,_bopat,2*RE_MAX_TAG*sizeof(char *));
@@ -3198,22 +3365,29 @@ static int gliderGun(MotherShip *ms, Byte *dfa, UChar **_lp,
 
 #if 0
    if(pspan){ pspan->end = lp; pspan->width = step; }
-   else if(ds && lp > ds->end){ ds->w = step; ds->end = lp; }
+   else if(ds){
+      if(ms->fors) mergeSpan(ms,ds,are,lp,step);
+      else if(lp > ds->end){ ds->w = step; ds->end = lp; }
+   }
 #else
    if(pspan){ pspan->width = step; if(*(pspan->end = lp)) pspan->end++; }
-   else if(ds && lp > ds->end){
-      ds->w = step; 
-      if(*(ds->end = lp)) ds->end++;	// minimal, if any, benefit
+   else if(ds){
+      if(ms->fors) mergeSpan(ms,ds,are,lp,step);
+      else if(lp > ds->end){
+	 ds->w = step; 
+	 if(*(ds->end = lp)) ds->end++;	// minimal, if any, benefit
+      }
    }
 #endif
 
    if(pacman){		// consume, want tags from last [successful] match
       *_lp = lp;	// pacman allows variable width matches
       if(tags){
+	 int spam = ms->nospan;
 	 ms->nospan = 1;
 	 if(*lp) pmatch(ms,dfa,plp,_bopat,stator);
 	 else memcpy(_bopat,bopat,2*RE_MAX_TAG*sizeof(char *));  // no matches
-	 ms->nospan = 0; //= spam
+	 ms->nospan = spam;
       }
       return 1; 
    }
@@ -3225,12 +3399,12 @@ static int gliderGun(MotherShip *ms, Byte *dfa, UChar **_lp,
 	 // don't need nospan as fixed width == "a.c" or PACMAN.
 	 // PACMAN doesn't get here. In any case, won't call op_CLO to set tags
 	 if(tags) pmatch(ms,dfa,ep - step,bopat,stator);  // set tags
-	 if(forkk(ms,efa,ep,bopat,stator,gid,0, superduper)) return 0;
+	 if(forkk(ms,efa,ep,bopat,stator,gid,ms->fors, superduper)) return 0;
       }   
    }
    // the zero match case: queue args we were called with
    // this case has not set tags
-   forkk(ms,efa,are,_bopat,stator,gid,0, superduper);
+   forkk(ms,efa,are,_bopat,stator,gid,ms->fors, superduper);
    return 0;
 }
 static int gliderGunN(MotherShip *ms, Byte *dfa, UChar **_lp, 
@@ -3263,10 +3437,10 @@ static int gliderGunN(MotherShip *ms, Byte *dfa, UChar **_lp,
       if(step){		// queue matches greedy first
 	 for(ep = lp; are < ep; ep -= step){
 	    if(tags) pmatch(ms,dfa,ep - step,bopat,stator);
-	    if(forkk(ms,efa,ep,bopat,stator,gid,0, superduper)) return 0;
+	    if(forkk(ms,efa,ep,bopat,stator,gid,ms->fors, superduper)) return 0;
 	 }   
       }
-      forkk(ms,efa,are,_bopat,stator,gid,0, superduper);
+      forkk(ms,efa,are,_bopat,stator,gid,ms->fors, superduper);
    }
    return 0;
 }
@@ -3293,7 +3467,7 @@ static int widerGlider(MotherShip *ms, Byte *dfa, UChar **_lp,
    }
    ms->clo1 = 0;
 #endif
-   //!!! figure out general spans
+   //!!! figure out general spans  ? same, w==width of first match
 
    cache[n++] = are;
    memcpy(bopat,_bopat,2*RE_MAX_TAG*sizeof(char *));
@@ -3422,7 +3596,7 @@ static int nodeGlider(MotherShip *ms, Byte *dfa, UChar **_lp,
       return 0;
    if(clop && !n) return 0;	// first round is required
 
-   while(n){   // Build rolling window of two adjunct rows of the search tree
+   while(n){   // Build rolling window of two adjacent rows of the search tree
       UChar  **cpp;
       int  s,kk,lsz = n;
       
@@ -3636,9 +3810,8 @@ static UChar *pmatch(MotherShip *ms,
 	 UChar   *es = ms->eos;
 	 int      f, pacman = ms->pacman;	ms->pacman = 0;
 
-	 if(!ms->nospan && *dfa != BOT && !(pacman && ms->fors)){
-	    if(!addDfaSpan(ms,dfa,&ds,&lp,&es)) goto fail;
-	 }
+	 if(!ms->nospan && *dfa != BOT)
+	    if(!addDfaSpan(ms,dfa,&ds,&lp,&es,ms->fors)) goto fail;
 	 are = lp;
 	 n   = ANYSKIP;
 	 switch(*dfa){
@@ -3689,7 +3862,10 @@ static UChar *pmatch(MotherShip *ms,
 	    if(are==lp) goto fail;
 	    are++; 
 	 }
-	 if(ds && lp > ds->end) ds->end = lp;
+	 if(ds){
+	    if(ms->fors){ if(are != lp) mergeSpan(ms,ds,are,lp,0); }
+	    else if(lp > ds->end) ds->end = lp;
+	 }
 
 	 if(pacman) break;
 
@@ -3939,31 +4115,47 @@ fail:
      *   code (computed goto) in the hope the compiler & CPU can optimize
      *   better than a switch.
      * Is it faster? (clang):
-     *   Not in my tests.
+     *   Not in my tests, a speed table:
      *   Matching n=100k ("a"*n+"b"*n+"c"*n+"d"*n + "e")*2 == 800,002 chars
      *   Flags: RE_SEARCH, RE_1ST_MATCH
      *   Compiler: clang (v18 x86_64) -O3 on linux
-     *           RE			|  tail	 |  manx  | GNU grep / -P
-     *   (1)  .*a.*b.*c.*d		| 0.0001 | 0.0001 | 0.015 / 0.017
-     *   (1b) .*a.*b.*c.*dX		| 0.0332 | 0.0393 | 0.012 / 0.055
-     *   (2)  .*[a_].*[b_].*[c_].*[d_]	| 0.0000 | 0.0001 | 0.014 / 0.019
-     *   (2b) .*[a_].*[b_].*[c_].*[d_]X	| 0.0338 | 0.0361 | 0.012 / 0.052
-     *   (3)  a*a*ab			| 0.0001 | 0.0001 | 0.013 / --
-     *   (3b) a*a*abX			| 0.0280 | 0.0297 | 0.012 / 0.043
-     *   (3c) a*a*abX  RE_SEARCH==0	| 0.0179 | 0.0178 |  ---
-     *   (4)  a*a*bc	 		| 0.0128 | 0.0124 | 0.014 /12.928
-     *   (4b) a*a*bcX	 		| 0.0251 | 0.0261 | 0.008 /01.586
-     *   (5b) .*a.*.*bcX 		| 0.0226 | 0.0241 | 0.006 /13.812
-     *   (6)  (?:aaaa)*(?:bbbb)*(?:cccc)*(?:dddd)*
-     *   				| 0.0008 | 0.0014 |   --  / 0.020
-     *   (6b) (?:aaaa)*(?:bbbb)*(?:cccc)*(?:dddd)*X
-     *   				| 0.0613 | 0.0667 |   --  /31.34
-     *   (6c) (?:aaaa)*(?:bbbb)*(?:cccc)*(?:dddd)*e$
-     *   				| 0.0312 | 0.0360 |   --  /35.90
-     *   (7)  (a+b)*(b+c)*(c+d)*(d+e)*	| 0.0003 | 0.0007 |   --  /0.014
-     *   (7b) (a+b)*(b+c)*(c+d)*(d+e)*X	| 0.1110 | 0.1134 |   --  /37.98
+     *           RE			|  tail	|  manx | GNU grep -E / -P
+     *   (0a) .*X			| 0.001 | 0.001 | 0.012 / 0.014
+     *   (0b) .*.X			| 0.028 | 0.032 | 0.012 / 0.015
+     *   (0c) [abcde]X			| 0.016 | 0.020 | 0.012 / 0.013
+     *   (1)  .*a.*b.*c.*d		| 0.001 | 0.001 | 0.015 / 0.017
+     *   (1b) .*a.*b.*c.*dX		| 0.029 | 0.032 | 0.012 / 0.055
+     *   (2)  .*[a_].*[b_].*[c_].*[d_]	| 0.001 | 0.001 | 0.014 / 0.019
+     *   (2b) .*[a_].*[b_].*[c_].*[d_]X	| 0.033 | 0.036 | 0.012 / 0.052
+     *   (3)  a*a*ab			| 0.001 | 0.001 | 0.013 / --
+     *   (3b) a*a*abX			| 0.027 | 0.028 | 0.012 / 0.043
+     *   (3c) a*a*abX  RE_SEARCH==0	| 0.017 | 0.018 |  ---
+     *   (4)  a*a*bc	 		| 0.014 | 0.014 | 0.014 /12.928
+     *   (4b) a*a*bcX	 		| 0.027 | 0.028 | 0.008 / 1.586
+     *   (5) .*a.*.*bcX 	!!!	| 0.044 | 0.051 | 0.012 /13.812
+     *   (6)  a*b*c*d*			| 0.001 | 0.001 | 0.012
+     *   (6b) a*b*c*d*X			| 0.042 | 0.043 | 0.012
+     *   (6c) (a|b)a*b*c*d*X		| 0.065 | 0.073 | 0.012 / 0.014
+     *   (7)  (?:aaaa)*(?:bbbb)*(?:cccc)*(?:dddd)*
+     *   				| 0.003 | 0.002 | 0.007 / 0.020
+     *   (7b) (?:aaaa)*(?:bbbb)*(?:cccc)*(?:dddd)*X
+     *   				| 0.070 | 0.075 | 0.012 /31.34
+     *   (7c) (?:aaaa)*(?:bbbb)*(?:cccc)*(?:dddd)*e$
+     *   				| 0.039 | 0.041 | 0.020 /35.90
+     *   (8)  (a|b)(?:aaaa)*(?:bbbb)*(?:cccc)*(?:dddd)*$
+     *   				| 0.001 | 0.001 | 0.007 / 0.017
+     *   (8b) (a|b)(?:aaaa)*(?:bbbb)*(?:cccc)*(?:dddd)*X$
+     *   				| 0.074 | 0.069 | 0.006 /27.62
+     *   (9)  (a+b)*(b+c)*(c+d)*(d+e)*	| 0.001 | 0.001 | 0.012 / 0.014
+     *   (9b) (a+b)*(b+c)*(c+d)*(d+e)*X	| 0.106 | 0.129 | 0.012 /37.98
+     *   (??) (aa|a)*c			|       |       | 0.012 / *
+     *   * --> "exceeded PCRE's backtracking limit"
      *   X is to force a fail, which is the worst case complete search.
      *   Does not includes regExpCompile time
+     *   (0) is the time it takes to scan every character once (or twice).
+     *     ".*X" scans backwards (for X) with memrchr (op_DOTSTARb). ".*.X"
+     *     walks backwards (op_DOTSTAR), "[abcde]X" scans forwards with
+     *     memchr (PREFIX).
      *   # Fibers makes a [smallish] difference
      *   20 Fibers, count matters, maybe 0.010s @ 5
      *   RE_SEARCH | RE_1ST_MATCH so I can compare to grep.
@@ -4093,6 +4285,7 @@ OP_SIG(op_EOL){		// EOL END or EOL AORB ..  if not in tag/node
    if(*lp != '\0') GOTO_OP(op_fail);
    JMP_NEXT_OP();		// next op: END or AORB
 }
+	//!!!RE_MID
 OP_SIG(op_BOL){ if(lp!=ms->bol)  GOTO_OP(op_fail);	 JMP_NEXT_OP(); }
 OP_SIG(op_DIGIT)
    { if(!*lp || !isdigit(*lp++)) GOTO_OP(op_fail);	 JMP_NEXT_OP(); }
@@ -4228,24 +4421,29 @@ OP_SIG(op_CLO){ // both CLO:[5] (*: none or more) & CLOP:[6] (+: one or more)
    DfaSpan *ds = 0;
    int      pacman = ms->pacman; ms->pacman = 0;	// for this op only
 
-   /* gliderGun can call twice for same DFA (match & set tags for fork)
-    * PACMAN vs spans:
+   /* gliderGun* can call twice for same DFA (match & set tags)
+    * Spans:
     *  -For spans of single character closures, it doesn't matter where/when
     *   a match starts (looking at you OR & PREFIX). PACMAN is multi-char,
     *   and, just like in (aaa)*, it matters a lot. But not for PREFIX
     *   (monotonically increasing start points [starting in the middle of a
     *   pacspan] will always have the same end point so an earlier start
-    *   point was the winner). OR can drop start points into the middle of
-    *   the pacspan with no previous winner.
-*  -??? clo backs into middle of pacspan???
-    *  -PACMAN can extend into the existing span --> es = ms->eos
+    *   point was the winner). 
+    *   For closures that back into this span, same thing: greedy wins and
+    *   greedest was run first. This requires the GC scheduler to behave
+    *   itself.
+    *   OR can drop start points into the middle of the pacspan with no
+    *   previous winner. Which is bad, see below.
+    *  -PACMAN can extend into the existing span. Which is fine, if the
+    *   existing span didn't win, and this start point reaches the [left]
+    *   edge of the span, it will fail also.
     *  -PACMAN suffers from out of order queuing due to GC since it then
     *   does not visit every character in the span. Fixing forkk fixed this.
     *  -If I had implmented spans first, I probably would have not [needed
     *   to] implmented PACMAN. Other than it enables (a*)*
     *   The trade off is, for REs like .*a*b and/or RE_SEARCH:
-    *   spans:  have to fork for every character in span, but only ONCE. 
-    *   PACMAN: first few passes are faster: no forks, suck up characters
+    *    -spans:  have to fork for every character in span, but only ONCE. 
+    *    -PACMAN: first few passes are faster: no forks, suck up characters
     *     and goto next op. But having to do it again and again and just
     *     like using strlen() (in DOTSTAR) that can get really slow.
     *     It is death [match]:   a*a*abX  vs  a*a*bcX  --> 0.027s vs 60s
@@ -4253,9 +4451,23 @@ OP_SIG(op_CLO){ // both CLO:[5] (*: none or more) & CLOP:[6] (+: one or more)
     *     Fixing forkk results in PACMAN [using spans] time dropping to
     *       0.027s, ho hum but fibers dropping from 305,885 to 200,002
     *     BUT not if OR as those can still be out of order.
+    *  -OR: Bugger. The problem is OR can create disjoint spans:
+    *     "(1|2|w)" -->  ---|- 2 -|--|- w -|- 1 -|---
+    *     1 sets span 1, 2 extends left edge of span to cover w so w (the
+    *     winner) isn't run. 
+    *     -I could reorder clauses shortest (or longest ala closures) first
+    *      (using serial to maintain priorty), then things just work. Except
+    *      I don't know length until after the span is set.
+    *     -Use tagged spans. Gets big fast for cascading ORs and serial
+    *      propagatation is dodgy.
+    *     -Use multiple entries for disjoint spans. Use heuristics to
+    *      control growth. This seems to work well but adds a lot of
+    *      overhead.
+    *     -See mergeSpan
+    *  -Back references: Like .*, not a problem, same as PACMAN
     */
-   if(!ms->nospan && *dfa != BOT && !(pacman && ms->fors))
-      if(!addDfaSpan(ms,dfa,&ds,&lp,&es)) GOTO_OP(op_fail);
+   if(!ms->nospan && *dfa != BOT)
+      if(!addDfaSpan(ms,dfa,&ds,&lp,&es, ms->fors)) GOTO_OP(op_fail);
 
    switch(*dfa){	// want: whileOp(re_ops[*dfa]) with 1 fcn call
 #if 0
@@ -4349,10 +4561,16 @@ OP_SIG(op_CLO){ // both CLO:[5] (*: none or more) & CLOP:[6] (+: one or more)
    }
 
 #if 0
-   if(ds && lp > ds->end) ds->end = lp;		// extend span
+   if(ds){
+      if(ms->fors){ if(are != lp) mergeSpan(ms,ds,are,lp,0); }
+      else if(lp > ds->end) ds->end = lp;		// extend span
+   }
 #else
-   if(ds && lp > ds->end)	// extend span
-      if(*(ds->end = lp)) ds->end++;	// minimal, if any, benefit
+   if(ds){
+      if(ms->fors){ if(are != lp) mergeSpan(ms,ds,are,lp,0); }
+      else if(lp > ds->end)	// extend span
+	     if(*(ds->end = lp)) ds->end++;	// minimal, if any, benefit
+   }
 #endif
 
    // Here it would be nice to know if there are STRs in the "main" path
@@ -4415,7 +4633,7 @@ OP_SIG(op_CLOMN){
    else
       if(!pacman && !ms->nospan){
 ms->nospan = 0;
-         if(!addDfaSpan(ms,dfa,&ds,&lp,&es)) GOTO_OP(op_fail);
+         if(!addDfaSpan(ms,dfa,&ds,&lp,&es,0)) GOTO_OP(op_fail);
 es--;
       }
 #endif
@@ -4546,9 +4764,9 @@ OP_SIG(op_DOTSTAR){	// .*[ab], .*. --> DOTSTAR, a variant of op_fork
       if(forkk(ms,dfa,lp,bopat,stator,gid,serial, sdf))
 	 break;		// match found or gid won, stop
    }
-#else	// GID <= ??? huh, faster but has bugs (length, biggus), out of order
+#else	// use gid < winningGID, have to fix eagar wins if same GID
    for(; are <= lp; are++){ // if I can make this work, can fork eagar
-      if(forkk(ms,dfa,are,bopat,stator,++ms->gid,serial, sdf))
+      if(forkk(ms,dfa,are,bopat,stator,gid,serial, sdf))
 	 break;		// match found or gid won, stop
    }
 #endif
@@ -4594,7 +4812,7 @@ OP_SIG(op_DOTSTARb){
    int	    n   = ms->eos - lp, span = 1, sdf = 0;
    unsigned gid, serial = ms->fors;
 
-#if 0
+#if 0	// I've left this here for posterity and testing
    if(!ms->hasRefs){	// back references!
       DotSpan *ds = spanner(ms,dfa); // does span exist?  caching doesn't help
       sdf = NOTADUP;		// 35+% speed up  .*a.*b.*c.*dX  800k text
@@ -5020,6 +5238,6 @@ void dfaDump(Byte *dfa, int showSz){
 }
 
 
-// (650) 253-0001. Russ Cox test squence:  (\d{3}-|\(\d{3}\\)\s+)(\d{3}-\d{4})
+// (650) 253-0001. Russ Cox test squence:  (\d{3}-|\(\d{3}\)\s+)(\d{3}-\d{4})
 // search this file(135,363 bytes): with PREFIX: 0.003635 sec, w/o: 0.068074
 // 18x speed up --> 37mb/sec
